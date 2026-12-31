@@ -260,6 +260,40 @@ async def get_table_details(table_id: str, runtime: ToolRuntime[AgentContext]) -
 
     language = runtime.context.language
 
+    # Páginas de columns: o backend limita cada connection GraphQL a 100 itens,
+    # então seguimos pageInfo.hasNextPage/endCursor até esgotar todas as páginas.
+    column_edges: list[dict] = list(table["columns"].get("edges", []))
+    page_info = table["columns"].get("pageInfo") or {}
+    after = page_info.get("endCursor")
+    seen_cursors: set[str] = set()
+    if page_info.get("hasNextPage") and after:
+        seen_cursors.add(after)
+        while True:
+            response = await _client.post(
+                url=GRAPHQL_URL,
+                json={
+                    "query": TABLE_DETAILS_QUERY,
+                    "variables": {"id": table_id, "after": after},
+                },
+            )
+            response.raise_for_status()
+            page_data = response.json()
+            page_tables = page_data.get("data", {}).get("allTable") or {}
+            page_table_edges = page_tables.get("edges", [])
+            if not page_table_edges:
+                break
+            page_columns = page_table_edges[0]["node"].get("columns") or {}
+            page_info = page_columns.get("pageInfo") or {}
+            page_edges = page_columns.get("edges") or []
+            column_edges.extend(page_edges)
+            has_next = page_info.get("hasNextPage")
+            cursor = page_info.get("endCursor")
+            if not has_next or not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            after = cursor
+    table["columns"]["edges"] = column_edges
+
     table_id = table["id"].split("TableNode:")[-1]
     table_name = localized_field(table, "name", language)
     table_description = localized_field(table, "description", language)

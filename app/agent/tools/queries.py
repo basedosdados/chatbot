@@ -71,7 +71,7 @@ query getDatasetDetails($id: ID!) {
 """
 
 TABLE_DETAILS_QUERY = """
-query getTableDetails($id: ID!) {
+query getTableDetails($id: ID!, $after: String) {
     allTable(id: $id, first: 1){
         edges {
             node {
@@ -92,7 +92,11 @@ query getTableDetails($id: ID!) {
                         }
                     }
                 }
-                columns {
+                columns(first: 100, after: $after) {
+                    pageInfo {
+                        hasNextPage
+                        endCursor
+                    }
                     edges {
                         node {
                             id

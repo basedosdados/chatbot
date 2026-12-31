@@ -467,6 +467,10 @@ class TestGetTableDetails:
                                     ]
                                 },
                                 "columns": {
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": None,
+                                    },
                                     "edges": [
                                         {
                                             "node": {
@@ -548,7 +552,7 @@ class TestGetTableDetails:
                                                 },
                                             }
                                         },
-                                    ]
+                                    ],
                                 },
                                 "dataset": {"id": "DatasetNode:dataset-1"},
                             }
@@ -680,6 +684,10 @@ class TestGetTableDetails:
                                 "temporalCoverage": None,
                                 "cloudTables": {"edges": []},
                                 "columns": {
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": None,
+                                    },
                                     "edges": [
                                         {
                                             "node": {
@@ -694,7 +702,7 @@ class TestGetTableDetails:
                                                 "directoryPrimaryKey": None,
                                             }
                                         }
-                                    ]
+                                    ],
                                 },
                                 "dataset": {"id": "DatasetNode:dataset-1"},
                             }
@@ -716,6 +724,215 @@ class TestGetTableDetails:
         assert table["name"] == "Table"  # English picked
         assert table["description"] == "Descrição"  # English empty -> pt fallback
         assert table["columns"][0]["description"] == "Status"  # English picked
+
+    @respx.mock
+    async def test_paginates_columns_across_pages(self):
+        """Tabelas com >100 colunas retornam todas as colunas, na ordem, com partitioned_by completo."""
+        page1_columns = [
+            {
+                "id": f"col-{i}",
+                "name": f"coluna_{i}",
+                "descriptionPt": f"Desc {i}",
+                "measurementUnit": None,
+                "coveredByDictionary": False,
+                "isPartition": False,
+                "bigqueryType": {"name": "STRING"},
+                "directoryPrimaryKey": None,
+            }
+            for i in range(100)
+        ]
+
+        page2_columns = [
+            {
+                "id": f"col-{i}",
+                "name": f"coluna_{i}",
+                "descriptionPt": f"Desc {i}",
+                "measurementUnit": None,
+                "coveredByDictionary": False,
+                "isPartition": False,
+                "bigqueryType": {"name": "STRING"},
+                "directoryPrimaryKey": None,
+            }
+            for i in range(100, 149)
+        ]
+        page2_columns.append(
+            {
+                "id": "col-149",
+                "name": "ano",
+                "descriptionPt": "Ano",
+                "measurementUnit": None,
+                "coveredByDictionary": False,
+                "isPartition": True,
+                "bigqueryType": {"name": "INT64"},
+                "directoryPrimaryKey": None,
+            }
+        )
+
+        def page1(request):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "allTable": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "TableNode:table-1",
+                                        "namePt": "Tabela",
+                                        "descriptionPt": "Desc",
+                                        "temporalCoverage": {
+                                            "start": "2020",
+                                            "end": "2023",
+                                        },
+                                        "cloudTables": {
+                                            "edges": [
+                                                {
+                                                    "node": {
+                                                        "gcpProjectId": "basedosdados",
+                                                        "gcpDatasetId": "ds",
+                                                        "gcpTableId": "tb",
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                        "columns": {
+                                            "pageInfo": {
+                                                "hasNextPage": True,
+                                                "endCursor": "cursor-1",
+                                            },
+                                            "edges": [
+                                                {"node": c} for c in page1_columns
+                                            ],
+                                        },
+                                        "dataset": {"id": "DatasetNode:dataset-1"},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+
+        def page2(request):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "allTable": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "TableNode:table-1",
+                                        "namePt": "Tabela",
+                                        "descriptionPt": "Desc",
+                                        "temporalCoverage": {
+                                            "start": "2020",
+                                            "end": "2023",
+                                        },
+                                        "cloudTables": {
+                                            "edges": [
+                                                {
+                                                    "node": {
+                                                        "gcpProjectId": "basedosdados",
+                                                        "gcpDatasetId": "ds",
+                                                        "gcpTableId": "tb",
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                        "columns": {
+                                            "pageInfo": {
+                                                "hasNextPage": False,
+                                                "endCursor": None,
+                                            },
+                                            "edges": [
+                                                {"node": c} for c in page2_columns
+                                            ],
+                                        },
+                                        "dataset": {"id": "DatasetNode:dataset-1"},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+
+        respx.post(self.GRAPHQL_URL).mock(side_effect=[page1, page2])
+
+        result = await get_table_details.ainvoke(
+            {"table_id": "table-1", "runtime": _runtime("pt")}
+        )
+        table = json.loads(result)
+
+        assert len(table["columns"]) == 150
+        assert [c["name"] for c in table["columns"]] == [
+            f"coluna_{i}" for i in range(149)
+        ] + ["ano"]
+        assert table["partitioned_by"] == ["ano"]
+
+        # exatamente 2 requests GraphQL; o 2º envia o cursor da página 1
+        calls = respx.calls
+        assert len(calls) == 2
+        assert json.loads(calls[0].request.content)["variables"].get("after") is None
+        assert json.loads(calls[1].request.content)["variables"]["after"] == "cursor-1"
+
+    @respx.mock
+    async def test_stops_when_has_next_without_cursor(self):
+        """hasNextPage=True mas endCursor=None não gera loop infinito (1 request só)."""
+        columns = [
+            {
+                "id": f"col-{i}",
+                "name": f"coluna_{i}",
+                "descriptionPt": None,
+                "measurementUnit": None,
+                "coveredByDictionary": False,
+                "isPartition": False,
+                "bigqueryType": {"name": "STRING"},
+                "directoryPrimaryKey": None,
+            }
+            for i in range(100)
+        ]
+
+        def single_page(request):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "allTable": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "TableNode:table-1",
+                                        "namePt": "Tabela",
+                                        "descriptionPt": None,
+                                        "temporalCoverage": None,
+                                        "cloudTables": {"edges": []},
+                                        "columns": {
+                                            "pageInfo": {
+                                                "hasNextPage": True,
+                                                "endCursor": None,
+                                            },
+                                            "edges": [{"node": c} for c in columns],
+                                        },
+                                        "dataset": {"id": "DatasetNode:dataset-1"},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+
+        respx.post(self.GRAPHQL_URL).mock(side_effect=[single_page])
+
+        result = await get_table_details.ainvoke(
+            {"table_id": "table-1", "runtime": _runtime("pt")}
+        )
+        table = json.loads(result)
+
+        assert len(table["columns"]) == 100
+        assert len(respx.calls) == 1
 
 
 class TestFetchUsageGuide:
